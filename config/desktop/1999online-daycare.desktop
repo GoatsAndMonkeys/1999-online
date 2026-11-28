@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Daycare
+GenericName=Monster daycare
+Comment=1999 Online's MonsterMesh daycare
+Exec=1999online --window --screen daycare --exit-on-back
+Icon=1999online
+Terminal=false
+Categories=Game;
+StartupNotify=false

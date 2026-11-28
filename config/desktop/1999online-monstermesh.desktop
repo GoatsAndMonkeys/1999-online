@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MonsterMesh
+GenericName=Monster game
+Comment=1999 Online's MonsterMesh game, with the same save as the palmtop
+Exec=1999online --window --screen monstermesh --exit-on-back
+Icon=1999online
+Terminal=false
+Categories=Game;RolePlaying;
+StartupNotify=false

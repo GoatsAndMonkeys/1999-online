@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WiFi Encounters
+GenericName=WiFi game
+Comment=1999 Online's WiFi Pikachu game: monsters appear from nearby networks
+Exec=1999online --window --screen wifi --exit-on-back
+Icon=1999online
+Terminal=false
+Categories=Game;
+StartupNotify=false

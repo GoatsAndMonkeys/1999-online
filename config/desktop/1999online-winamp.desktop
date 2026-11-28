@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MeshAmp
+GenericName=Music player
+Comment=1999 Online's Winamp-style player; music keeps playing after the window closes
+Exec=1999online --window --screen amp --exit-on-back
+Icon=1999online
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=false
