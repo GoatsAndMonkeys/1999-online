@@ -56,6 +56,10 @@ public:
     void tick();
 
     bool quit_requested() const { return quit_; }
+    // Backing out of the first screen above the menu quits instead of showing
+    // the menu: a launcher opened that screen directly (--exit-on-back).
+    // A shortcut key that goes back down to the menu still shows it.
+    void set_exit_on_root(bool on) { exit_on_root_ = on; }
 
 private:
     struct Entry {
@@ -120,6 +124,8 @@ private:
 
     bool exit_armed_ = false;
     bool quit_ = false;
+    bool exit_on_root_ = false;
+    bool jumping_ = false;            // open_app_key() is popping down the stack
     int user_skin_ = -1;              // the skin the user picked (a screen may force another)
 };
 

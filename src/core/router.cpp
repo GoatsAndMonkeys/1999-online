@@ -334,6 +334,13 @@ void Router::push(ScreenId id) {
 
 void Router::pop() {
     if (stack_.size() <= 1) return;
+    // Opened straight from a launcher: leaving the first screen quits rather
+    // than showing the menu. Not while a shortcut is walking down the stack.
+    if (exit_on_root_ && !jumping_ && stack_.size() == 2) {
+        if (!quit_) stack_.back().screen->on_hide();   // once, however often asked
+        quit_ = true;
+        return;
+    }
     stack_.back().screen->on_hide();
     lv_obj_t* body = stack_.back().body;
     stack_.pop_back();          // screen dtor runs while its objects still exist
@@ -393,7 +400,9 @@ bool Router::open_app_key(int digit) {
     // Already open somewhere in the stack: go back down to it.
     for (size_t i = 0; i < stack_.size(); ++i) {
         if (stack_[i].id != id) continue;
+        jumping_ = true;
         while (stack_.size() > i + 1) pop();
+        jumping_ = false;
         refresh_chrome();
         return true;
     }

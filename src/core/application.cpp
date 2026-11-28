@@ -63,6 +63,7 @@ struct Args {
     std::string icon_path;   // --icon <file.png> <size>: render the launcher icon and exit
     int icon_size = 100;
     bool demo = false;
+    bool exit_on_back = false;   // --exit-on-back: leaving the --screen screen quits
 };
 
 Args parse_args(int argc, char** argv) {
@@ -72,6 +73,7 @@ Args parse_args(int argc, char** argv) {
         if (s == "--shots" && i + 1 < argc) a.shots_dir = argv[++i];
         else if (s == "--screen" && i + 1 < argc) a.start_screen = argv[++i];
         else if (s == "--demo") a.demo = true;
+        else if (s == "--exit-on-back") a.exit_on_back = true;
         else if (s == "--skin" && i + 1 < argc) a.skin = argv[++i];
         else if (s == "--icon" && i + 2 < argc) {
             a.icon_path = argv[++i];
@@ -386,6 +388,7 @@ int Application::run(int argc, char** argv) {
         if (!args.start_screen.empty() && screen_from_slug(args.start_screen, start) &&
             start != ui::ScreenId::Menu) {
             router.push(start);
+            router.set_exit_on_root(args.exit_on_back);
         }
         // The messenger's radio (PC1999_MESH / "mesh.target"); never with --demo.
         MeshBackend::Options mesh_opt;
