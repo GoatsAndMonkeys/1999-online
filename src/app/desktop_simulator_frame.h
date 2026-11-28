@@ -31,7 +31,15 @@ public:
     static constexpr int kScreenX = 155;
     static constexpr int kScreenY = 21;
 
-    explicit DesktopSimulatorFrame(const AssetManager& assets);
+    // Window mode: the bare 320x170 screen in a resizable window, no device
+    // shell and no on-screen keys, `scale` times larger to begin with.
+    struct Options {
+        bool window = false;
+        int scale = 3;
+    };
+
+    explicit DesktopSimulatorFrame(const AssetManager& assets) : DesktopSimulatorFrame(assets, Options{}) {}
+    DesktopSimulatorFrame(const AssetManager& assets, Options options);
     ~DesktopSimulatorFrame();
 
     DesktopSimulatorFrame(const DesktopSimulatorFrame&) = delete;
@@ -57,6 +65,11 @@ private:
     void render();
     void set_dark_mode(bool dark_mode);
 
+    Options options_;
+    int logical_w_{kWidth};
+    int logical_h_{kHeight};
+    int screen_x_{kScreenX};
+    int screen_y_{kScreenY};
     SDL_Window* window_{nullptr};
     SDL_Renderer* renderer_{nullptr};
     SDL_Texture* light_texture_{nullptr};

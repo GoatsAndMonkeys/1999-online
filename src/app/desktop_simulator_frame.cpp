@@ -23,11 +23,6 @@
 namespace app {
 namespace {
 
-constexpr SDL_Rect kScreenRect{DesktopSimulatorFrame::kScreenX,
-                               DesktopSimulatorFrame::kScreenY,
-                               view::kScreenWidth,
-                               view::kScreenHeight};
-
 uint32_t map_control_key(SDL_Keycode key) {
     switch (key) {
         case SDLK_RIGHT:
@@ -81,8 +76,16 @@ uint32_t utf8_character_size(const char* text) {
 
 } // namespace
 
-DesktopSimulatorFrame::DesktopSimulatorFrame(const AssetManager& assets) {
-    initialized_ = initialize_sdl() && load_shell_textures(assets) && initialize_display();
+DesktopSimulatorFrame::DesktopSimulatorFrame(const AssetManager& assets, Options options)
+    : options_(options) {
+    if (options_.window) {
+        options_.scale = std::clamp(options_.scale, 1, 8);
+        logical_w_ = view::kScreenWidth;
+        logical_h_ = view::kScreenHeight;
+        screen_x_ = 0;
+        screen_y_ = 0;
+    }
+    initialized_ = initialize_sdl() && (options_.window || load_shell_textures(assets)) && initialize_display();
     if (!initialized_) {
         LOG_ERROR("failed to initialize desktop SDL compositor");
     }
@@ -126,12 +129,15 @@ bool DesktopSimulatorFrame::initialize_sdl() {
         return false;
     }
 
-    window_ = SDL_CreateWindow("Template App",
+    const int scale = options_.window ? options_.scale : 1;
+    Uint32 flags = SDL_WINDOW_ALLOW_HIGHDPI;
+    if (options_.window) flags |= SDL_WINDOW_RESIZABLE;
+    window_ = SDL_CreateWindow(options_.window ? "1999 Online" : "Template App",
                                SDL_WINDOWPOS_CENTERED,
                                SDL_WINDOWPOS_CENTERED,
-                               kWidth,
-                               kHeight,
-                               SDL_WINDOW_ALLOW_HIGHDPI);
+                               logical_w_ * scale,
+                               logical_h_ * scale,
+                               flags);
     if (!window_) {
         LOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
         return false;
@@ -151,7 +157,12 @@ bool DesktopSimulatorFrame::initialize_sdl() {
         return false;
     }
 
-    if (SDL_RenderSetLogicalSize(renderer_, kWidth, kHeight) != 0) {
+    if (options_.window) {
+        // Never smaller than the device screen; integer steps keep pixels square.
+        SDL_SetWindowMinimumSize(window_, logical_w_, logical_h_);
+        SDL_RenderSetIntegerScale(renderer_, SDL_TRUE);
+    }
+    if (SDL_RenderSetLogicalSize(renderer_, logical_w_, logical_h_) != 0) {
         LOG_ERROR("SDL_RenderSetLogicalSize failed: {}", SDL_GetError());
         return false;
     }
@@ -337,7 +348,8 @@ void DesktopSimulatorFrame::handle_event(const SDL_Event& event, bool& running) 
             return;
         case SDL_WINDOWEVENT:
             if (event.window.event == SDL_WINDOWEVENT_CLOSE) running = false;
-            if (event.window.event == SDL_WINDOWEVENT_EXPOSED) render();
+            if (event.window.event == SDL_WINDOWEVENT_EXPOSED ||
+                event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) render();
             if (event.window.event == SDL_WINDOWEVENT_LEAVE) update_pointer(0, 0, false);
             return;
         case SDL_MOUSEMOTION:
@@ -352,10 +364,10 @@ void DesktopSimulatorFrame::handle_event(const SDL_Event& event, bool& running) 
                 SDL_RenderWindowToLogical(renderer_, event.button.x, event.button.y, &logical_x, &logical_y);
                 const auto x = static_cast<int32_t>(logical_x);
                 const auto y = static_cast<int32_t>(logical_y);
-                const bool in_screen = x >= kScreenRect.x && x < kScreenRect.x + kScreenRect.w &&
-                                       y >= kScreenRect.y && y < kScreenRect.y + kScreenRect.h;
+                const bool in_screen = x >= screen_x_ && x < screen_x_ + view::kScreenWidth &&
+                                       y >= screen_y_ && y < screen_y_ + view::kScreenHeight;
                 update_pointer(event.button.x, event.button.y, pressed && in_screen);
-                keypad_->handle_pointer(x, y, pressed);
+                if (!options_.window) keypad_->handle_pointer(x, y, pressed);
                 render();
             }
             else if (event.button.button == SDL_BUTTON_MIDDLE) {
@@ -403,10 +415,10 @@ void DesktopSimulatorFrame::update_pointer(int32_t window_x, int32_t window_y, b
     float logical_x = 0.0F;
     float logical_y = 0.0F;
     SDL_RenderWindowToLogical(renderer_, window_x, window_y, &logical_x, &logical_y);
-    pointer_x_ = std::clamp(static_cast<int32_t>(logical_x) - kScreenRect.x,
+    pointer_x_ = std::clamp(static_cast<int32_t>(logical_x) - screen_x_,
                             0,
                             view::kScreenWidth - 1);
-    pointer_y_ = std::clamp(static_cast<int32_t>(logical_y) - kScreenRect.y,
+    pointer_y_ = std::clamp(static_cast<int32_t>(logical_y) - screen_y_,
                             0,
                             view::kScreenHeight - 1);
     pointer_pressed_ = pressed;
@@ -424,12 +436,16 @@ void DesktopSimulatorFrame::render() {
         return;
     }
 
-    SDL_SetRenderDrawColor(renderer_, 0x20, 0x21, 0x24, 0xff);
+    const SDL_Rect screen{screen_x_, screen_y_, view::kScreenWidth, view::kScreenHeight};
+    if (options_.window) SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 0xff);   // letterbox
+    else SDL_SetRenderDrawColor(renderer_, 0x20, 0x21, 0x24, 0xff);
     SDL_RenderClear(renderer_);
-    auto* shell = dark_mode_ ? dark_texture_ : light_texture_;
-    if (shell) SDL_RenderCopy(renderer_, shell, nullptr, nullptr);
-    if (keypad_) keypad_->render(renderer_);
-    if (lvgl_texture_) SDL_RenderCopy(renderer_, lvgl_texture_, nullptr, &kScreenRect);
+    if (!options_.window) {
+        auto* shell = dark_mode_ ? dark_texture_ : light_texture_;
+        if (shell) SDL_RenderCopy(renderer_, shell, nullptr, nullptr);
+        if (keypad_) keypad_->render(renderer_);
+    }
+    if (lvgl_texture_) SDL_RenderCopy(renderer_, lvgl_texture_, nullptr, &screen);
     SDL_RenderPresent(renderer_);
 }
 

@@ -64,6 +64,8 @@ struct Args {
     int icon_size = 100;
     bool demo = false;
     bool exit_on_back = false;   // --exit-on-back: leaving the --screen screen quits
+    bool window = false;         // --window: bare screen in a resizable window (desktop)
+    int scale = 3;               // --scale N: window mode's starting size, N x 320x170
 };
 
 Args parse_args(int argc, char** argv) {
@@ -74,6 +76,8 @@ Args parse_args(int argc, char** argv) {
         else if (s == "--screen" && i + 1 < argc) a.start_screen = argv[++i];
         else if (s == "--demo") a.demo = true;
         else if (s == "--exit-on-back") a.exit_on_back = true;
+        else if (s == "--window") a.window = true;
+        else if (s == "--scale" && i + 1 < argc) a.scale = std::max(1, std::atoi(argv[++i]));
         else if (s == "--skin" && i + 1 < argc) a.skin = argv[++i];
         else if (s == "--icon" && i + 2 < argc) {
             a.icon_path = argv[++i];
@@ -352,7 +356,10 @@ int Application::run(int argc, char** argv) {
     } else {
 #if USE_DESKTOP
         assets = std::make_unique<app::AssetManager>();
-        frame = std::make_unique<app::DesktopSimulatorFrame>(*assets);
+        app::DesktopSimulatorFrame::Options fo;
+        fo.window = args.window;
+        fo.scale = args.scale;
+        frame = std::make_unique<app::DesktopSimulatorFrame>(*assets, fo);
         display = frame->display();
 #else
         display = init_device_display();
