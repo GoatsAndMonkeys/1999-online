@@ -3,8 +3,11 @@
 #include "mm_json.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,6 +16,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -248,10 +252,16 @@ AudioPlayer::AudioPlayer() : mailbox_(std::make_shared<Mailbox>()) {
             sysvol_applied_ = true;
         }
     }
+    // A shared mpv left playing by an earlier run (or the other screen):
+    // pick up where it is.
+    find_backend();
+    if (backend_ == Backend::Mpv && ipc_connect()) sync_mpv(true);
 }
 
 AudioPlayer::~AudioPlayer() {
-    kill_child();
+    stop_tap();
+    ipc_close();      // the shared mpv plays on
+    kill_child();     // an ffplay child does not
 }
 
 AudioPlayer& audio_player() {
@@ -443,7 +453,10 @@ void AudioPlayer::apply_mailbox() {
 // ── Playback ────────────────────────────────────────────────────────────────
 
 void AudioPlayer::find_backend() {
-    backend_path_ = find_on_path("mpv");
+    // PC1999_PLAYER=ffplay forces the old child-owned player (tests, odd setups).
+    const char* want = std::getenv("PC1999_PLAYER");
+    const bool force_ffplay = want && std::string(want) == "ffplay";
+    backend_path_ = force_ffplay ? std::string() : find_on_path("mpv");
     if (!backend_path_.empty()) {
         backend_ = Backend::Mpv;
         return;
@@ -463,21 +476,11 @@ const char* AudioPlayer::backend_name() {
 
 bool AudioPlayer::spawn(const std::string& target) {
     kill_child();
-    // Look again each time while nothing is installed (the user may fix that).
-    if (backend_ == Backend::Unknown || backend_ == Backend::None) find_backend();
-    if (backend_ == Backend::None) return false;
-
     // Everything the child needs is built before fork(): after it, only
     // async-signal-safe calls are allowed in a multi-threaded process.
-    std::vector<std::string> args;
     const int vol = sysvol_ ? 100 : volume_;     // system volume does the turning down
-    if (backend_ == Backend::Mpv) {
-        args = {"mpv", "--no-video", "--really-quiet", "--volume=" + std::to_string(vol),
-                "--", target};
-    } else {
-        args = {"ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                "-volume", std::to_string(vol), "-i", target};
-    }
+    std::vector<std::string> args = {"ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+                                     "-volume", std::to_string(vol), "-i", target};
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
@@ -501,8 +504,309 @@ bool AudioPlayer::spawn(const std::string& target) {
     }
     pid_ = pid;
     started_ = std::chrono::steady_clock::now();
-    if (tap_on_) start_tap();
     return true;
+}
+
+// ── Shared mpv ──────────────────────────────────────────────────────────────
+
+std::string AudioPlayer::runtime_dir() {
+    const char* x = std::getenv("XDG_RUNTIME_DIR");
+    std::string d = (x && *x) ? std::string(x) + "/1999online"
+                              : "/tmp/1999online-" + std::to_string(static_cast<unsigned>(getuid()));
+    return d;
+}
+
+bool AudioPlayer::parse_ipc_reply(const std::string& line, int request_id, JsonValue& data,
+                                  std::string& error) {
+    JsonValue doc;
+    if (!json_parse(line, doc) || !doc.is_object()) return false;
+    if (doc.has("event") || !doc["request_id"].is_number()) return false;
+    if (doc["request_id"].as_int(-1) != request_id) return false;
+    error = doc["error"].is_string() ? doc["error"].str() : std::string("bad reply");
+    data = doc["data"];
+    return true;
+}
+
+bool AudioPlayer::locate(const std::string& path, int hint, const std::vector<Track>& files,
+                         const std::vector<Station>& stations, const std::vector<Station>& retro,
+                         Kind& kind, int& index) {
+    if (path.empty()) return false;
+    auto find = [&](auto&& at, int n, Kind k) {
+        if (hint >= 0 && hint < n && at(hint) == path) {
+            kind = k;
+            index = hint;
+            return true;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (at(i) == path) {
+                kind = k;
+                index = i;
+                return true;
+            }
+        }
+        return false;
+    };
+    return find([&](int i) -> const std::string& { return files[i].path; }, static_cast<int>(files.size()), Kind::File) ||
+           find([&](int i) -> const std::string& { return stations[i].url; }, static_cast<int>(stations.size()), Kind::Station) ||
+           find([&](int i) -> const std::string& { return retro[i].url; }, static_cast<int>(retro.size()), Kind::Retro);
+}
+
+std::vector<std::string> AudioPlayer::targets(Kind kind) const {
+    std::vector<std::string> out;
+    if (kind == Kind::File) for (const Track& t : files_) out.push_back(t.path);
+    if (kind == Kind::Station) for (const Station& s : stations_) out.push_back(s.url);
+    if (kind == Kind::Retro) for (const Station& s : retro_) out.push_back(s.url);
+    return out;
+}
+
+bool AudioPlayer::ipc_connect() {
+    ipc_close();
+    const std::string path = socket_path();
+    sockaddr_un addr{};
+    if (path.size() >= sizeof(addr.sun_path)) return false;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    const int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+    ipc_fd_ = fd;
+    ipc_buf_.clear();
+    ipc_command("[\"disable_event\",\"all\"]");   // replies only, no event chatter
+    JsonValue pid;
+    mpv_pid_ = ipc_command("[\"get_property\",\"pid\"]", &pid) ? static_cast<pid_t>(pid.as_int(-1)) : -1;
+    return ipc_fd_ >= 0;
+}
+
+void AudioPlayer::ipc_close() {
+    if (ipc_fd_ >= 0) close(ipc_fd_);
+    ipc_fd_ = -1;
+    ipc_buf_.clear();
+}
+
+// One command, waiting (briefly) for its reply. A broken socket closes it.
+bool AudioPlayer::ipc_command(const std::string& args_json, JsonValue* data, int timeout_ms) {
+    if (ipc_fd_ < 0) return false;
+    const int id = ipc_next_id_++;
+    const std::string msg = "{\"command\":" + args_json + ",\"request_id\":" + std::to_string(id) + "}\n";
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    for (size_t off = 0; off < msg.size();) {
+        const ssize_t n = send(ipc_fd_, msg.data() + off, msg.size() - off, flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ipc_close();
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        size_t nl;
+        while ((nl = ipc_buf_.find('\n')) != std::string::npos) {
+            const std::string line = ipc_buf_.substr(0, nl);
+            ipc_buf_.erase(0, nl + 1);
+            JsonValue d;
+            std::string err;
+            if (parse_ipc_reply(line, id, d, err)) {
+                if (data) *data = d;
+                return err == "success";
+            }
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return false;                 // slow, not gone: keep the socket
+        pollfd pfd{ipc_fd_, POLLIN, 0};
+        const int r = poll(&pfd, 1, static_cast<int>(left));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        char buf[4096];
+        const ssize_t n = read(ipc_fd_, buf, sizeof(buf));
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) {
+            ipc_close();
+            return false;
+        }
+        ipc_buf_.append(buf, static_cast<size_t>(n));
+        if (ipc_buf_.size() > (1u << 22)) ipc_buf_.clear();   // a runaway playlist reply
+    }
+}
+
+// Ask the shared mpv to quit and wait for it to be gone (it removes its
+// socket on the way out, which must not hit the next mpv's socket).
+void AudioPlayer::quit_mpv() {
+    if (ipc_fd_ < 0 && !ipc_connect()) return;
+    const pid_t pid = mpv_pid_;
+    ipc_command("[\"quit\"]", nullptr, 200);
+    ipc_close();
+    if (pid > 0) {
+        for (int i = 0; i < 100 && kill(pid, 0) == 0; ++i) usleep(10000);
+        if (kill(pid, 0) == 0) kill(pid, SIGKILL);
+    } else {
+        usleep(100000);
+    }
+    mpv_pid_ = -1;
+    playlist_kind_ = Kind::None;
+    playlist_.clear();
+    playlist_count_ = -1;
+}
+
+bool AudioPlayer::spawn_mpv(Kind kind, int index) {
+    quit_mpv();
+    const std::string dir = runtime_dir();
+    mkdir(dir.c_str(), 0700);
+    const std::string sock = socket_path();
+    unlink(sock.c_str());                      // stale: nothing answered on it
+
+    std::vector<std::string> list = targets(kind);
+    if (index < 0 || index >= static_cast<int>(list.size())) return false;
+    const int vol = sysvol_ ? 100 : volume_;
+    std::vector<std::string> args = {
+        "mpv", "--no-video", "--no-terminal", "--really-quiet", "--idle=no",
+        "--force-window=no", "--input-ipc-server=" + sock,
+        "--volume=" + std::to_string(vol), "--playlist-start=" + std::to_string(index), "--"};
+    args.insert(args.end(), list.begin(), list.end());
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    const char* exe = backend_path_.c_str();
+
+    // Double fork + setsid: mpv belongs to no one, so it plays on when this
+    // process exits (and never becomes our zombie).
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setsid();
+        const pid_t inner = fork();
+        if (inner != 0) _exit(inner < 0 ? 1 : 0);
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+        }
+        for (int fd = 3; fd < 1024; ++fd) close(fd);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGHUP, SIG_IGN);
+        execv(exe, argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    // Wait for its socket (mpv opens it before it starts playing).
+    for (int i = 0; i < 150; ++i) {
+        if (ipc_connect()) break;
+        usleep(20000);
+    }
+    if (ipc_fd_ < 0) return false;
+    playlist_kind_ = kind;
+    playlist_ = std::move(list);
+    playlist_count_ = static_cast<int>(playlist_.size());
+    return true;
+}
+
+// Read the shared player's state into kind_ / index_ / state_. `full` also
+// re-reads its playlist (after attaching, or when its length changed).
+void AudioPlayer::sync_mpv(bool full) {
+    if (ipc_fd_ < 0) return;
+    JsonValue v;
+    const Kind old_kind = kind_;
+    const int old_index = index_;
+    const State old_state = state_;
+    const bool old_paused = paused_;
+    const std::string old_other = other_title_;
+
+    int count = -1;
+    if (ipc_command("[\"get_property\",\"playlist-count\"]", &v)) count = static_cast<int>(v.as_int(-1));
+    if (ipc_fd_ < 0) return;                     // gone: tick() handles it
+    if (full || count != playlist_count_) {
+        playlist_count_ = count;
+        playlist_.clear();
+        playlist_kind_ = Kind::None;
+        if (ipc_command("[\"get_property\",\"playlist\"]", &v, 1000) && v.is_array()) {
+            for (const JsonValue& e : v.items()) playlist_.push_back(e.get_string("filename"));
+            for (Kind k : {Kind::File, Kind::Station, Kind::Retro}) {
+                if (k == Kind::File && !scanned_) rescan_files();
+                if (!playlist_.empty() && playlist_ == targets(k)) playlist_kind_ = k;
+            }
+        }
+    }
+    int pos = -1;
+    if (ipc_command("[\"get_property\",\"playlist-pos\"]", &v)) pos = static_cast<int>(v.as_int(-1));
+    std::string path;
+    if (ipc_command("[\"get_property\",\"path\"]", &v) && v.is_string()) path = v.str();
+    if (ipc_command("[\"get_property\",\"pause\"]", &v)) paused_ = v.as_bool(false);
+    if (ipc_command("[\"get_property\",\"time-pos\"]", &v) && v.is_number())
+        elapsed_ = std::max(0, static_cast<int>(v.as_double()));
+    if (ipc_fd_ < 0) return;
+
+    if (path.empty() && pos >= 0 && pos < static_cast<int>(playlist_.size())) path = playlist_[pos];
+    Kind k = Kind::None;
+    int i = -1;
+    if (!path.empty() && path[0] == '/' && !scanned_) rescan_files();
+    if (playlist_kind_ != Kind::None && pos >= 0 && pos < static_cast<int>(playlist_.size()) &&
+        playlist_[pos] == path) {
+        k = playlist_kind_;
+        i = pos;
+    } else if (!locate(path, pos, files_, stations_, retro_, k, i)) {
+        k = Kind::None;
+        i = -1;
+    }
+    other_title_.clear();
+    if (k == Kind::None && !path.empty()) {
+        const size_t slash = path.find_last_of('/');
+        other_title_ = slash == std::string::npos ? path : path.substr(slash + 1);
+    }
+    if (k != Kind::None || !path.empty()) {
+        kind_ = k;
+        index_ = i;
+    }
+    state_ = path.empty() || paused_ ? State::Stopped : State::Playing;
+    if (kind_ != old_kind || index_ != old_index || state_ != old_state || paused_ != old_paused ||
+        other_title_ != old_other) {
+        ++revision_;
+        if (tap_on_ && (kind_ != old_kind || index_ != old_index || state_ != old_state)) {
+            if (state_ == State::Playing) start_tap();
+            else stop_tap();
+        }
+    }
+}
+
+void AudioPlayer::write_now_playing() {
+    if (backend_ != Backend::Mpv) return;
+    const std::string dir = runtime_dir();
+    if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return;
+    const char* kind = kind_ == Kind::File ? "file" : kind_ == Kind::Station ? "station"
+                     : kind_ == Kind::Retro ? "retro" : "none";
+    const char* st = state_ == State::Playing ? "playing" : paused_ ? "paused" : "stopped";
+    const std::string target = current_target();
+    std::string j = "{\"state\":\"" + std::string(st) + "\",\"kind\":\"" + kind +
+                    "\",\"index\":" + std::to_string(index_) +
+                    ",\"title\":\"" + json_escape(title()) +
+                    "\",\"target\":\"" + json_escape(target) +
+                    "\",\"elapsed\":" + std::to_string(elapsed_seconds()) +
+                    ",\"socket\":\"" + json_escape(socket_path()) + "\"}\n";
+    const std::string path = now_playing_path();
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = std::fwrite(j.data(), 1, j.size(), f) == j.size();
+    if (std::fclose(f) == 0 && ok) std::rename(tmp.c_str(), path.c_str());
+    else std::remove(tmp.c_str());
+    written_rev_ = revision_;
 }
 
 // ── PCM tap ─────────────────────────────────────────────────────────────────
@@ -596,7 +900,7 @@ void AudioPlayer::kill_child() {
     const pid_t pid = pid_;
     pid_ = -1;
     kill(pid, SIGTERM);
-    // Both players exit promptly on SIGTERM; wait briefly, then insist.
+    // ffplay exits promptly on SIGTERM; wait briefly, then insist.
     for (int i = 0; i < 100; ++i) {
         int status = 0;
         const pid_t r = waitpid(pid, &status, WNOHANG);
@@ -608,52 +912,98 @@ void AudioPlayer::kill_child() {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
-bool AudioPlayer::play_station(int i) {
-    if (i < 0 || i >= static_cast<int>(stations_.size())) return false;
+bool AudioPlayer::play_item(Kind kind, int i) {
+    // Look again each time while nothing is installed (the user may fix that).
+    if (backend_ == Backend::Unknown || backend_ == Backend::None) find_backend();
     ++revision_;
-    kind_ = Kind::Station;
-    index_ = i;
-    if (!spawn(stations_[i].url)) {
+    if (backend_ == Backend::None) {
+        kind_ = kind;
+        index_ = i;
         state_ = State::Stopped;
         return false;
     }
-    state_ = State::Playing;
-    return true;
+    bool ok = false;
+    if (backend_ == Backend::Mpv) {
+        if (ipc_fd_ < 0) ipc_connect();          // another 1999 Online may have started it
+        if (ipc_fd_ >= 0) sync_mpv(false);
+        if (ipc_fd_ >= 0 && playlist_kind_ == kind && playlist_ == targets(kind)) {
+            // mpv already holds this list: jump (or just resume the paused item).
+            if (!(paused_ && kind_ == kind && index_ == i)) {
+                ok = ipc_command("[\"playlist-play-index\"," + std::to_string(i) + "]") ||
+                     ipc_command("[\"set_property\",\"playlist-pos\"," + std::to_string(i) + "]");
+                if (ok) elapsed_ = 0;
+            } else {
+                ok = true;
+            }
+            if (ok) ipc_command("[\"set_property\",\"pause\",false]");
+        }
+        if (!ok) {
+            ok = spawn_mpv(kind, i);
+            elapsed_ = 0;
+        }
+        paused_ = false;
+    } else {
+        const std::vector<std::string> list = targets(kind);
+        ok = spawn(list[i]);
+    }
+    kind_ = kind;
+    index_ = i;
+    other_title_.clear();
+    state_ = ok ? State::Playing : State::Stopped;
+    if (ok) {
+        started_ = std::chrono::steady_clock::now();
+        if (tap_on_) start_tap();
+    }
+    write_now_playing();
+    return ok;
+}
+
+bool AudioPlayer::play_station(int i) {
+    if (i < 0 || i >= static_cast<int>(stations_.size())) return false;
+    return play_item(Kind::Station, i);
 }
 
 bool AudioPlayer::play_retro(int i) {
     if (i < 0 || i >= static_cast<int>(retro_.size())) return false;
-    ++revision_;
-    kind_ = Kind::Retro;
-    index_ = i;
-    if (!spawn(retro_[i].url)) {
-        state_ = State::Stopped;
-        return false;
-    }
-    state_ = State::Playing;
-    return true;
+    return play_item(Kind::Retro, i);
 }
 
 bool AudioPlayer::play_file(int i) {
     const std::vector<Track>& list = files();
     if (i < 0 || i >= static_cast<int>(list.size())) return false;
-    ++revision_;
-    kind_ = Kind::File;
-    index_ = i;
-    if (!spawn(list[i].path)) {
-        state_ = State::Stopped;
-        return false;
-    }
-    state_ = State::Playing;
-    return true;
+    return play_item(Kind::File, i);
 }
 
 void AudioPlayer::stop() {
+    if (backend_ == Backend::Mpv) {
+        stop_tap();
+        quit_mpv();
+    }
     kill_child();
+    paused_ = false;
+    elapsed_ = 0;
     if (state_ != State::Stopped) {
         state_ = State::Stopped;
         ++revision_;
     }
+    write_now_playing();
+}
+
+void AudioPlayer::pause() {
+    if (backend_ != Backend::Mpv || kind_ != Kind::File || state_ != State::Playing) {
+        stop();
+        return;
+    }
+    if (ipc_fd_ < 0 && !ipc_connect()) {
+        stop();
+        return;
+    }
+    if (!ipc_command("[\"set_property\",\"pause\",true]")) return;
+    stop_tap();
+    paused_ = true;
+    state_ = State::Stopped;
+    ++revision_;
+    write_now_playing();
 }
 
 bool AudioPlayer::next() {
@@ -687,6 +1037,32 @@ bool AudioPlayer::prev() {
 
 void AudioPlayer::tick() {
     apply_mailbox();
+    if (backend_ == Backend::Mpv) {
+        if (ipc_fd_ >= 0) {
+            sync_mpv(false);
+            if (ipc_fd_ < 0) {                   // mpv quit (end of the list, or someone stopped it)
+                stop_tap();
+                paused_ = false;
+                elapsed_ = 0;
+                playlist_kind_ = Kind::None;
+                playlist_.clear();
+                playlist_count_ = -1;
+                if (state_ != State::Stopped) {
+                    state_ = State::Stopped;
+                    ++revision_;
+                }
+            }
+        } else {
+            // Not attached: look for a player another 1999 Online started.
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_connect_try_ > std::chrono::seconds(1)) {
+                last_connect_try_ = now;
+                if (ipc_connect()) sync_mpv(true);
+            }
+        }
+        if (written_rev_ != revision_) write_now_playing();
+        return;
+    }
     if (pid_ <= 0) return;
     int status = 0;
     const pid_t r = waitpid(pid_, &status, WNOHANG);
@@ -718,11 +1094,12 @@ std::string AudioPlayer::title() const {
     if (kind_ == Kind::Retro && index_ >= 0 && index_ < static_cast<int>(retro_.size())) {
         return retro_[index_].name;
     }
-    return {};
+    return other_title_;
 }
 
 int AudioPlayer::elapsed_seconds() const {
-    if (state_ != State::Playing) return 0;
+    if (state_ != State::Playing && !paused_) return 0;
+    if (backend_ == Backend::Mpv) return elapsed_;
     const auto d = std::chrono::steady_clock::now() - started_;
     return static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(d).count());
 }
@@ -740,6 +1117,8 @@ void AudioPlayer::set_volume(int v) {
             muted_ = false;
         }
         sysvol_applied_ = true;
+    } else if (ipc_fd_ >= 0) {
+        ipc_command("[\"set_property\",\"volume\"," + std::to_string(v) + "]");   // the shared mpv, at once
     }
     ++revision_;
 }

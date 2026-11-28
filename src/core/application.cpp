@@ -141,7 +141,7 @@ struct KeyHooks {
             bool ok = true;
             if (key == platform::kKeyPlayPause) {
                 if (p.playing()) {
-                    p.stop();
+                    p.pause();      // files pause; streams stop
                 } else if (p.kind() == K::Station) {
                     ok = p.play_station(p.index());
                 } else if (p.kind() == K::Retro) {

@@ -748,8 +748,11 @@ private:
 
     void toggle() {
         const View v = view();
-        if (v.playing) stop();
-        else if (v.kind != Kind::None && v.index >= 0) play(v.kind, v.index);   // what was on last
+        if (v.playing) {
+            // A local file pauses (and resumes where it was); a stream stops.
+            if (demo()) fake_.playing = false;
+            else audio_player().pause();
+        } else if (v.kind != Kind::None && v.index >= 0) play(v.kind, v.index);   // what was on last
         else play_selected();
     }
 
