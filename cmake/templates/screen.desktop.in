@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=@SCREEN_NAME@
+Comment=@SCREEN_COMMENT@
+Exec=/usr/bin/1999online --screen @SCREEN_SLUG@ --exit-on-back
+Icon=share/images/1999online.png
+Terminal=false
+Categories=@SCREEN_CATEGORIES@
+StartupNotify=false
+X-Ground0-Radio=mesh
+X-Ground0-DeskTile=true

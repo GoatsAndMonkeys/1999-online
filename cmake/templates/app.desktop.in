@@ -7,3 +7,4 @@ Icon=share/images/1999online.png
 Terminal=false
 Categories=Game;
 StartupNotify=false
+X-Ground0-Radio=mesh

@@ -25,6 +25,32 @@ configure_file(
     @ONLY
 )
 
+# One launcher app per screen: each opens straight into its screen and quits
+# back to the launcher when you leave it (--exit-on-back). Ground0 shows them
+# as desktop tiles (X-Ground0-DeskTile). Fields: slug|name|categories (comma list)|comment.
+set(APP_SCREEN_APPS
+    "buddies|Buddy List|Network,InstantMessaging,|Mesh messenger buddy list"
+    "mailbox|Mailbox|Network,Email,|Mesh mail"
+    "amp|MeshAmp|AudioVideo,Audio,Player,|Winamp-style music player"
+    "monstermesh|MonsterMesh|Game,|Monster battles over the mesh"
+    "space|Mesh Space|Network,|Profiles and posts on the mesh"
+)
+set(APP_SCREEN_DESKTOP_FILES "")
+foreach(screen IN LISTS APP_SCREEN_APPS)
+    string(REPLACE "|" ";" fields "${screen}")
+    list(GET fields 0 SCREEN_SLUG)
+    list(GET fields 1 SCREEN_NAME)
+    list(GET fields 2 SCREEN_CATEGORIES)
+    list(GET fields 3 SCREEN_COMMENT)
+    string(REPLACE "," ";" SCREEN_CATEGORIES "${SCREEN_CATEGORIES}")
+    configure_file(
+        "${CMAKE_CURRENT_LIST_DIR}/templates/screen.desktop.in"
+        "${APP_GENERATED_DIR}/1999online-${SCREEN_SLUG}.desktop"
+        @ONLY
+    )
+    list(APPEND APP_SCREEN_DESKTOP_FILES "${APP_GENERATED_DIR}/1999online-${SCREEN_SLUG}.desktop")
+endforeach()
+
 if(APP_INSTALL_SYSTEMD_SERVICE)
     configure_file(
         "${CMAKE_CURRENT_LIST_DIR}/templates/app.service.in"
@@ -57,7 +83,7 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/images/"
     PATTERN "1999online*.png"
 )
 
-install(FILES "${APP_GENERATED_DIR}/1999online.desktop"
+install(FILES "${APP_GENERATED_DIR}/1999online.desktop" ${APP_SCREEN_DESKTOP_FILES}
     DESTINATION "${CMAKE_INSTALL_DATADIR}/APPLaunch/applications"
 )
 
