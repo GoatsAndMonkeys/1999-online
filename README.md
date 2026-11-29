@@ -71,6 +71,10 @@ projects/
     monster_mesh_pi/
 ```
 
+For a given 1999 Online release, use the engine tag of the same name: 0.2.1
+builds against the `1999online-0.2.1` tag
+(`git clone -b 1999online-0.2.1 https://github.com/GoatsAndMonkeys/monster_mesh.git pokemesh`).
+
 To put it somewhere else, pass `-DMM_ROOT=/path/to/monster_mesh_pi` to CMake,
 or set `MM_ROOT=/path/to/monster_mesh_pi` for `scripts/build-deb.sh`.
 
